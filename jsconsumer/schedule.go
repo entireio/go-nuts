@@ -19,8 +19,8 @@ const UnlimitedMaxDeliver = backoff.UnlimitedMaxDeliver
 //
 // It takes values rather than a live consumer or a [RetryConfig] on purpose.
 // The same arithmetic has to run in three places — [NewRetry] at construction,
-// a fleet CI lint over rendered NACK Consumer CRs before merge, and (when
-// bind-only mode lands) the library at startup against the durable's ACTUAL
+// a fleet CI lint over rendered NACK Consumer CRs before merge, and (in
+// bind-only mode) the library at startup against the durable's ACTUAL
 // server-side config — and three implementations of it would drift. ENT-1535
 // was a consumer whose real redelivery envelope was 34h22m while its config
 // advertised 17h45m; duplicated timing arithmetic is precisely how that
