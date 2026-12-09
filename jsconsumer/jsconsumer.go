@@ -220,6 +220,8 @@ type Config struct {
 	// missing stream — and binds, with its usual backoff, once the durable
 	// appears. A durable deleted under a running loop is recovered the same way.
 	// A durable whose stored config fails validation is a permanent error.
+	// These checks run at bind and rebind only; see BindValidator, "When it
+	// runs".
 	BindOnly bool
 
 	// BindValidator, with BindOnly, is the caller's own check of the durable's
@@ -323,7 +325,7 @@ func (c Config) EffectiveDrainWindow() time.Duration {
 	return c.DrainWindow
 }
 
-// EffectiveAckWait is the AckWait actually applied to the JetStream consumer:
+// EffectiveAckWait is the AckWait this Config applies to a durable it creates:
 // Config.AckWait, or DefaultAckWait when zero. Use it — not the raw field —
 // anywhere the real value matters, e.g. wiring a natsmsg.KeepInProgress
 // heartbeat by hand (a zero ackWait there is a no-op).
@@ -338,8 +340,8 @@ func (c Config) EffectiveAckWait() time.Duration {
 	return c.AckWait
 }
 
-// EffectiveMaxDeliver is the MaxDeliver actually applied to the JetStream
-// consumer: Config.MaxDeliver, or DefaultMaxDeliver when zero. Use it — not
+// EffectiveMaxDeliver is the MaxDeliver this Config applies to a durable it
+// creates: Config.MaxDeliver, or DefaultMaxDeliver when zero. Use it — not
 // the raw field — when building a backoff.Policy for this consumer's
 // messages: the two packages read zero differently (here it means "default
 // to DefaultMaxDeliver"; on the policy it means unlimited redeliveries, the
