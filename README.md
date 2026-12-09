@@ -193,6 +193,29 @@ and `jsconsumer` add the OpenTelemetry API; all three use `nats.go/jetstream`):
   unvalidated. Callers that need strict validation should stop workers before
   replacing a durable, or provision a new name for the changed configuration.
 
+  The checks run at bind and rebind only. An in-place edit of the durable (a
+  consumer update changing `MaxDeliver`, `BackOff`, `AckWait` or the filter) or a
+  same-name replacement can take effect while a worker is still consuming, so
+  **stop bound workers before changing or replacing a durable**. Runtime drift
+  detection is not provided.
+
+  `Config.EffectiveAckWait()` and `EffectiveMaxDeliver()` are client-side
+  values; under `BindOnly` they are the defaults, not the stored settings. Don't
+  feed `EffectiveMaxDeliver()` to a `backoff.Policy` there: give the policy its
+  own `MaxDeliver` and have `BindValidator` check the broker's value against it
+  (a `Retry` does this check itself at bind):
+
+  ```go
+  const maxDeliver = 5
+  policy := backoff.Policy{NakDelay: time.Second, Factor: 2, MaxDelay: time.Minute, MaxDeliver: maxDeliver, TermOnExhaustion: true}
+  cfg.BindValidator = func(c jetstream.ConsumerConfig) error {
+      if c.MaxDeliver != maxDeliver {
+          return fmt.Errorf("max deliver is %d, the retry policy expects %d", c.MaxDeliver, maxDeliver)
+      }
+      return nil
+  }
+  ```
+
   ```go
   // Provisioned elsewhere (CLI, controller, migration), e.g. starting at the
   // end of the stream:

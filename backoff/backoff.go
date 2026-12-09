@@ -22,7 +22,11 @@
 // jsconsumer.Config.MaxDeliver, where 0 means "default to DefaultMaxDeliver":
 // bridge with jsconsumer.Config.EffectiveMaxDeliver() (never the raw field), so
 // an unset consumer MaxDeliver becomes the real default here instead of
-// unlimited. Missing message metadata (a synthetic test message) reads as the
+// unlimited. That bridge describes a consumer this package creates; under
+// jsconsumer.Config.BindOnly, EffectiveMaxDeliver() is only the default, not the
+// bound durable's setting, so build the Policy from a MaxDeliver constant of your
+// own and have Config.BindValidator require the stored MaxDeliver to equal it.
+// Missing message metadata (a synthetic test message) reads as the
 // first delivery — base NakDelay, never final — the safe default being another
 // retry, not a Term.
 //

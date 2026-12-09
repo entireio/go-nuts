@@ -247,6 +247,17 @@ type Config struct {
 	// running loop has not yet noticed. Callers that need strict validation must
 	// stop the workers before replacing a durable, or provision a new name for
 	// the changed configuration and roll the workers onto it.
+	//
+	// # When it runs
+	//
+	// At bind and rebind only — the first bind, and each one [Run] makes after
+	// the loop closes. It does not run again while a worker is consuming: an
+	// in-place edit of the durable (a consumer update that changes MaxDeliver,
+	// BackOff, AckWait or the filter, as a declarative controller applies it)
+	// does not close the loop, so it takes effect under a running worker that
+	// has not re-validated it. The same holds for the built-in Retry and
+	// Schedule checks. Operators must stop bound workers before changing or
+	// replacing a durable; detecting drift at runtime is not provided.
 	BindValidator func(stored jetstream.ConsumerConfig) error
 
 	// Tracer opens the per-message consumer span; nil uses the global OTel
@@ -316,6 +327,10 @@ func (c Config) EffectiveDrainWindow() time.Duration {
 // Config.AckWait, or DefaultAckWait when zero. Use it — not the raw field —
 // anywhere the real value matters, e.g. wiring a natsmsg.KeepInProgress
 // heartbeat by hand (a zero ackWait there is a no-op).
+//
+// It is a client-side value computed from this Config only. With BindOnly the
+// creation fields must be unset, so it always returns DefaultAckWait whatever
+// the bound durable stores; it does NOT report the broker's setting.
 func (c Config) EffectiveAckWait() time.Duration {
 	if c.AckWait == 0 {
 		return DefaultAckWait
@@ -331,6 +346,13 @@ func (c Config) EffectiveAckWait() time.Duration {
 // jetstream.ConsumerConfig semantics), so passing a zero Config.MaxDeliver
 // through verbatim would make TermOnExhaustion never fire on the broker's
 // real final delivery and orphan work-queue messages (COR-762).
+//
+// It is a client-side value computed from this Config only. With BindOnly the
+// creation fields must be unset, so it always returns DefaultMaxDeliver
+// whatever the bound durable stores; it does NOT report the broker's setting,
+// and must not feed a backoff.Policy there. Give the policy its own MaxDeliver
+// and have [Config.BindValidator] require the stored value to equal it (a
+// [Retry] does this check for itself at bind).
 func (c Config) EffectiveMaxDeliver() int {
 	if c.MaxDeliver == 0 {
 		return DefaultMaxDeliver

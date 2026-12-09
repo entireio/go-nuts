@@ -286,7 +286,6 @@ func TestBindOnlyRejectsCreationFields(t *testing.T) {
 // Run returns it instead of retrying, and the consumer is left as it was.
 func TestBindOnlyRejectsUnsuitableConsumers(t *testing.T) {
 	nc, js := runTestEnv(t)
-	bindStream(t, js, "bind_rej", "bind.rej")
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name    string
