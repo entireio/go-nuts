@@ -272,6 +272,7 @@ func TestRetryableStartError(t *testing.T) {
 		{"no JetStream responder", fmt.Errorf("create: %w", nats.ErrNoResponders), true},
 		{"request timeout", fmt.Errorf("create: %w", nats.ErrTimeout), true},
 		{"disconnected", fmt.Errorf("create: %w", nats.ErrDisconnected), true},
+		{"missing durable (bind-only)", fmt.Errorf("bind: %w", jetstream.ErrConsumerNotFound), true},
 		{"closed connection", fmt.Errorf("create: %w", nats.ErrConnectionClosed), false},
 		{"server failure", fmt.Errorf("create: %w", &jetstream.APIError{Code: 500, ErrorCode: 10999, Description: "temporarily unavailable"}), true},
 		{"permission violation", fmt.Errorf("create: %w", nats.ErrPermissionViolation), false},

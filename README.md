@@ -159,12 +159,51 @@ and `jsconsumer` add the OpenTelemetry API; all three use `nats.go/jetstream`):
   spent. AckExplicit, bounded AckWait and MaxDeliver, optional
   InactiveThreshold / MaxAckPending, shutdown-aware consume-error logging,
   optional `KeepInProgress` heartbeat. Also `Retry` — see below.
+
+  **Bind-only mode** (`Config.BindOnly`, off by default) consumes from a
+  durable somebody else provisioned, without creating or updating it. The
+  caller owns the durable's whole config — filter, AckWait, BackOff,
+  MaxDeliver, and where it starts reading — and the library only binds by
+  `Stream` + `Durable`, then runs the same handler, supervision and graceful
+  shutdown. Retry validation (`Retry.MaxDeliver`, the `Schedule` checks, the
+  stream `maxAge` check) reads the durable's *stored* config. Config fields
+  that describe a durable to create (`FilterSubject(s)`, `AckWait`,
+  `MaxDeliver`, `InactiveThreshold`, `MaxAckPending`, `BackOff`) must be unset,
+  as must `KeepInProgress`; setting one is a `Start`/`Run` error. The durable
+  must be a **named pull consumer with `AckExplicit`** — what the create path
+  always makes: `Durable` is required, a push consumer is refused by the NATS
+  client, and an ephemeral, `AckNone` or `AckAll` consumer is a permanent
+  error (those policies have no per-message ack/nak/redelivery, which the
+  handlers and `Retry` depend on). A missing
+  durable fails `Start` with an error wrapping `jetstream.ErrConsumerNotFound`;
+  `Run` treats it as retryable and binds, on its usual backoff, once it exists
+  (and again if it is deleted underneath a running loop). A stored config that
+  fails validation is permanent and returned.
+
+  ```go
+  // Provisioned elsewhere (CLI, controller, migration), e.g. starting at the
+  // end of the stream:
+  //   js.CreateConsumer(ctx, "orders", jetstream.ConsumerConfig{
+  //       Durable: "billing", AckPolicy: jetstream.AckExplicitPolicy,
+  //       FilterSubject: "orders.created", DeliverPolicy: jetstream.DeliverNewPolicy,
+  //   })
+  cfg := jsconsumer.Config{
+      Stream:   "orders",
+      Durable:  "billing",
+      BindOnly: true,
+      Name:     "billing",
+      SpanName: "billing.consume",
+  }
+  err := jsconsumer.Run(ctx, nc, cfg, func(ctx context.Context, m jetstream.Msg) {
+      _ = m.Ack()
+  })
+  ```
 - **`jsconsumer.Schedule`** — a consumer's retry timing as plain values, and
   `Validate` / `Err`: the single implementation of the arithmetic that says
   whether it hangs together. Pure — no NATS connection, no I/O, no clock — so
   the same function runs at `Start`, in a fleet CI lint over rendered NACK
-  Consumer CRs at merge time, and (when bind-only mode lands) at startup
-  against the durable's real server-side config. Compile it in rather
+  Consumer CRs at merge time, and, in bind-only mode, at startup against the
+  durable's real server-side config. Compile it in rather
   than restating the arithmetic; duplicated timing maths is exactly how
   ENT-1535's consumer came to advertise 17h45m while really taking 34h22m.
   Checks the cumulative ladder against `MaxTimeToDeadLetter`, `ackWait` against

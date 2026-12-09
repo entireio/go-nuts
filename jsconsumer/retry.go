@@ -359,7 +359,7 @@ type RetryConfig struct {
 // # Who owns the schedule
 //
 // The SERVER does. A durable's BackOff ladder — set through Config.BackOff
-// today, through a NACK Consumer CR once bind-only mode lands — is the single
+// today, through a NACK Consumer CR, bound with Config.BindOnly — is the single
 // source of truth for when a failed delivery comes back. This type does not
 // run a schedule of its own; on the retry path it disposes of NOTHING, and the
 // ladder redelivers when AckWait expires.

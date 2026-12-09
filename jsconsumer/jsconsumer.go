@@ -52,6 +52,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -159,9 +160,8 @@ type Config struct {
 	// Start always sends this value to CreateOrUpdateConsumer, so a nil also
 	// CLEARS any ladder already on the durable. A consumer whose ladder is
 	// managed declaratively therefore cannot just omit it here — that erases
-	// the managed ladder on every start. Declarative management needs a
-	// bind-only mode that skips consumer creation, which does not exist yet;
-	// until it does, the app states the ladder here.
+	// the managed ladder on every start. Such a consumer sets BindOnly, which
+	// skips consumer creation and validates against the stored ladder instead.
 	BackOff []time.Duration
 
 	// Retry is where this consumer's retries END: dead-letter capture, then
@@ -187,6 +187,38 @@ type Config struct {
 	// one. Naming two different monitors is a Start error: one durable has one
 	// ack floor, and one poll loop should read it.
 	FloorMonitor *FloorMonitor
+
+	// BindOnly consumes from an EXISTING durable without creating it or
+	// touching its broker configuration: [Start] and [Run] look the durable up
+	// by Stream and Durable and attach to it, and never call
+	// CreateOrUpdateConsumer. The caller (a provisioning step, a declarative
+	// controller, an operator) owns the durable's whole config, including where
+	// it starts reading (DeliverPolicy, OptStartSeq, ...), which an
+	// already-created durable keeps across restarts. Off by default, so
+	// existing callers keep creating/updating their durable exactly as before.
+	//
+	// The durable's STORED config, not this Config, is what the retry
+	// validation reads: its BackOff, AckWait and MaxDeliver are checked with
+	// [Schedule] (against the stream's max age too) and against Retry's
+	// MaxDeliver. For the same reason the fields that describe a durable to be
+	// created — FilterSubject(s), AckWait, MaxDeliver, InactiveThreshold,
+	// MaxAckPending, BackOff — must be left unset: they would be silently
+	// ignored, so setting one is a config error. KeepInProgress is rejected too,
+	// because [Process] sizes its heartbeat from Config.AckWait and has no
+	// way to see the stored one.
+	//
+	// The durable must be a named pull consumer with AckPolicy AckExplicit —
+	// what the created path always makes. A push consumer is refused by the
+	// nats.go client; an ephemeral, AckNone or AckAll consumer is a permanent
+	// Start/Run error, because those policies lack the per-message
+	// ack/nak/term and redelivery this package's handlers and [Retry] rely on.
+	//
+	// A durable that does not exist yet fails Start with an error wrapping
+	// [jetstream.ErrConsumerNotFound]; [Run] treats it as retryable — like a
+	// missing stream — and binds, with its usual backoff, once the durable
+	// appears. A durable deleted under a running loop is recovered the same way.
+	// A durable whose stored config fails validation is a permanent error.
+	BindOnly bool
 
 	// Tracer opens the per-message consumer span; nil uses the global OTel
 	// tracer provider.
@@ -325,6 +357,17 @@ func (c Config) validate(nc *nats.Conn, onMsg func(context.Context, jetstream.Ms
 	if c.FloorMonitor != nil && c.Retry != nil && c.Retry.Monitor() != nil && c.FloorMonitor != c.Retry.Monitor() {
 		return fmt.Errorf("jsconsumer(%s): %w", c.Name, errMonitorConflict)
 	}
+	if c.BindOnly {
+		// Nothing below can be judged here: the schedule lives on the durable
+		// and is checked once it has been fetched (see bind).
+		if err := c.validateBindOnly(); err != nil {
+			return err
+		}
+		if nc == nil {
+			return fmt.Errorf("jsconsumer(%s): nil nats conn", c.Name)
+		}
+		return nil
+	}
 	if c.Retry != nil && c.Retry.MaxDeliver() != c.EffectiveMaxDeliver() {
 		// A policy that disagrees with the broker either never reaches its
 		// terminal branch or reaches it early (COR-762) — and with Retry the
@@ -334,7 +377,7 @@ func (c Config) validate(nc *nats.Conn, onMsg func(context.Context, jetstream.Ms
 	}
 	// The whole retry schedule — the server's ladder plus whatever the Retry
 	// expects of it — is checked in one place, by the same function fleet CI
-	// runs over a rendered Consumer CR and a future bind-only mode will run
+	// runs over a rendered Consumer CR and bind-only mode runs
 	// against the durable's live config. See [Schedule].
 	//
 	// Only for a consumer that opted into one of them. A durable that carries
@@ -350,6 +393,32 @@ func (c Config) validate(nc *nats.Conn, onMsg func(context.Context, jetstream.Ms
 	}
 	if nc == nil {
 		return fmt.Errorf("jsconsumer(%s): nil nats conn", c.Name)
+	}
+	return nil
+}
+
+// validateBindOnly rejects the settings that describe a durable to create. In
+// bind-only mode the broker's config is the only one in force, so a value here
+// would be silently ignored, or worse, believed.
+func (c Config) validateBindOnly() error {
+	var set []string
+	add := func(name string, isSet bool) {
+		if isSet {
+			set = append(set, name)
+		}
+	}
+	add("FilterSubject", c.FilterSubject != "")
+	add("FilterSubjects", len(c.FilterSubjects) != 0)
+	add("AckWait", c.AckWait != 0)
+	add("MaxDeliver", c.MaxDeliver != 0)
+	add("InactiveThreshold", c.InactiveThreshold != 0)
+	add("MaxAckPending", c.MaxAckPending != 0)
+	add("BackOff", len(c.BackOff) != 0)
+	if len(set) > 0 {
+		return fmt.Errorf("jsconsumer(%s): BindOnly uses the durable's stored config, so %s must be unset", c.Name, strings.Join(set, ", "))
+	}
+	if c.KeepInProgress {
+		return fmt.Errorf("jsconsumer(%s): KeepInProgress is not supported with BindOnly: the heartbeat is sized from Config.AckWait, which BindOnly leaves unset", c.Name)
 	}
 	return nil
 }
@@ -370,10 +439,17 @@ func (c Config) floorMonitor() *FloorMonitor {
 // schedule is this consumer's retry timing as plain values: the server ladder
 // it runs, and the client-side expectations its Retry holds about that ladder.
 func (c Config) schedule() Schedule {
+	return c.scheduleFor(c.BackOff, c.EffectiveMaxDeliver(), c.EffectiveAckWait())
+}
+
+// scheduleFor is [Config.schedule] over a given ladder, cap and AckWait: the
+// Config's own for a durable this package creates, the stored ones for a
+// durable it only binds.
+func (c Config) scheduleFor(backOff []time.Duration, maxDeliver int, ackWait time.Duration) Schedule {
 	s := Schedule{
-		ServerBackOff: c.BackOff,
-		MaxDeliver:    max(c.EffectiveMaxDeliver(), 0), // unlimited reads as "no terminal branch"
-		AckWait:       c.EffectiveAckWait(),
+		ServerBackOff: backOff,
+		MaxDeliver:    max(maxDeliver, 0), // unlimited reads as "no terminal branch"
+		AckWait:       ackWait,
 	}
 	if c.Retry != nil {
 		exp := c.Retry.expectations()
@@ -412,6 +488,12 @@ func (c Config) checkAgainstStream(ctx context.Context, js jetstream.JetStream) 
 	if c.Retry == nil && len(c.BackOff) == 0 {
 		return nil
 	}
+	return c.checkScheduleAgainstStream(ctx, js, c.schedule())
+}
+
+// checkScheduleAgainstStream is the retention half of [Config.checkAgainstStream]
+// for an already-built schedule.
+func (c Config) checkScheduleAgainstStream(ctx context.Context, js jetstream.JetStream, sched Schedule) error {
 	// js.Stream fetches STREAM.INFO to build the handle, so the config is
 	// already in hand — a second Info call would be one more round trip and one
 	// more failure mode on the startup path.
@@ -423,7 +505,6 @@ func (c Config) checkAgainstStream(ctx context.Context, js jetstream.JetStream) 
 	if info == nil {
 		return fmt.Errorf("jsconsumer(%s): stream %q returned no config to check the ladder against its retention", c.Name, c.Stream)
 	}
-	sched := c.schedule()
 	sched.StreamMaxAge = info.Config.MaxAge
 	if err := sched.Err(); err != nil {
 		return fmt.Errorf("jsconsumer(%s): %w", c.Name, err)
@@ -554,11 +635,83 @@ func windowElapsed(done <-chan struct{}, window time.Duration) bool {
 	}
 }
 
+// bind attaches to the existing durable and validates the retry schedule
+// against what the broker actually stores for it. It creates and updates
+// nothing.
+func (c Config) bind(ctx context.Context, js jetstream.JetStream) (jetstream.Consumer, error) {
+	cons, err := js.Consumer(ctx, c.Stream, c.Durable)
+	if err != nil {
+		return nil, fmt.Errorf("jsconsumer(%s): bind consumer %s/%s: %w", c.Name, c.Stream, c.Durable, err)
+	}
+	info := cons.CachedInfo()
+	if info == nil {
+		return nil, fmt.Errorf("jsconsumer(%s): consumer %s/%s returned no config to validate", c.Name, c.Stream, c.Durable)
+	}
+	stored := info.Config
+	// Retry, redelivery and per-message disposition only mean something on a
+	// named durable with explicit acks. js.Consumer also finds ephemerals (by
+	// their server-assigned name), which die with their subscription, and
+	// AckNone/AckAll have no per-message Nak/Term/redelivery. Push consumers
+	// are refused by the client itself.
+	if stored.Durable == "" {
+		return nil, fmt.Errorf("jsconsumer(%s): consumer %s/%s is not a durable (ephemeral consumers are not resumable): BindOnly requires a named durable", c.Name, c.Stream, c.Durable)
+	}
+	if stored.AckPolicy != jetstream.AckExplicitPolicy {
+		return nil, fmt.Errorf("jsconsumer(%s): durable %s/%s has AckPolicy %s: BindOnly requires AckExplicit, since AckNone and AckAll have no per-message ack, nak or redelivery", c.Name, c.Stream, c.Durable, stored.AckPolicy)
+	}
+	// Same two checks validate runs for a created durable, over the stored
+	// values: the cross-check first so a MaxDeliver mismatch reports as itself.
+	if c.Retry != nil && c.Retry.MaxDeliver() != stored.MaxDeliver {
+		return nil, fmt.Errorf("jsconsumer(%s): Retry MaxDeliver is %d but the bound durable %s/%s has %d: they must match or the dead-letter branch misses the broker's final delivery", c.Name, c.Retry.MaxDeliver(), c.Stream, c.Durable, stored.MaxDeliver)
+	}
+	if c.Retry != nil || len(stored.BackOff) > 0 {
+		sched := c.scheduleFor(stored.BackOff, stored.MaxDeliver, stored.AckWait)
+		if err := sched.Err(); err != nil {
+			return nil, fmt.Errorf("jsconsumer(%s): bound durable %s/%s: %w", c.Name, c.Stream, c.Durable, err)
+		}
+		if err := c.checkScheduleAgainstStream(ctx, js, sched); err != nil {
+			return nil, err
+		}
+	}
+	return cons, nil
+}
+
+// createConsumer is the original path: check the ladder against the stream,
+// then create or update the durable from the Config.
+func (c Config) createConsumer(ctx context.Context, js jetstream.JetStream) (jetstream.Consumer, error) {
+	if err := c.checkAgainstStream(ctx, js); err != nil {
+		return nil, err
+	}
+	cons, err := js.CreateOrUpdateConsumer(ctx, c.Stream, jetstream.ConsumerConfig{
+		Durable:           c.Durable,
+		AckPolicy:         jetstream.AckExplicitPolicy,
+		AckWait:           c.EffectiveAckWait(),
+		MaxDeliver:        c.EffectiveMaxDeliver(),
+		FilterSubject:     c.FilterSubject,
+		FilterSubjects:    c.FilterSubjects,
+		InactiveThreshold: c.InactiveThreshold,
+		MaxAckPending:     c.MaxAckPending,
+		// Always sent, so an update carries it — and so a nil CLEARS whatever
+		// ladder the durable had, leaving AckWait as the schedule. That is
+		// why a declaratively-managed ladder cannot simply be omitted here:
+		// see Config.BackOff.
+		BackOff: c.BackOff,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("jsconsumer(%s): create consumer %s/%s: %w", c.Name, c.Stream, c.Durable, err)
+	}
+	return cons, nil
+}
+
 // Start creates/updates the durable consumer on nc and begins delivering
 // messages to onMsg, returning a Runner that drains and Stops when ctx is
 // cancelled. The stream must already exist (provisioned declaratively);
 // callers whose cells opt in per-stream gate Start behind that opt-in so a
 // cell without the stream doesn't error at CreateOrUpdateConsumer.
+//
+// With Config.BindOnly it instead binds to a durable that must already exist
+// and leaves its configuration untouched; everything after that — delivery,
+// handler context, shutdown — is identical.
 //
 // # The handler context
 //
@@ -599,26 +752,17 @@ func Start(ctx context.Context, nc *nats.Conn, cfg Config, onMsg func(context.Co
 	if err != nil {
 		return nil, fmt.Errorf("jsconsumer(%s): jetstream.New: %w", cfg.Name, err)
 	}
-	if err := cfg.checkAgainstStream(ctx, js); err != nil {
-		return nil, err
-	}
-	cons, err := js.CreateOrUpdateConsumer(ctx, cfg.Stream, jetstream.ConsumerConfig{
-		Durable:           cfg.Durable,
-		AckPolicy:         jetstream.AckExplicitPolicy,
-		AckWait:           cfg.EffectiveAckWait(),
-		MaxDeliver:        cfg.EffectiveMaxDeliver(),
-		FilterSubject:     cfg.FilterSubject,
-		FilterSubjects:    cfg.FilterSubjects,
-		InactiveThreshold: cfg.InactiveThreshold,
-		MaxAckPending:     cfg.MaxAckPending,
-		// Always sent, so an update carries it — and so a nil CLEARS whatever
-		// ladder the durable had, leaving AckWait as the schedule. That is
-		// why a declaratively-managed ladder cannot simply be omitted here:
-		// see Config.BackOff.
-		BackOff: cfg.BackOff,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("jsconsumer(%s): create consumer %s/%s: %w", cfg.Name, cfg.Stream, cfg.Durable, err)
+	var cons jetstream.Consumer
+	if cfg.BindOnly {
+		cons, err = cfg.bind(ctx, js)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		cons, err = cfg.createConsumer(ctx, js)
+		if err != nil {
+			return nil, err
+		}
 	}
 	consumeOpts := []jetstream.PullConsumeOpt{jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, cerr error) {
 		if isShutdownConsumeErr(ctx, cerr) {
@@ -692,6 +836,7 @@ func Start(ctx context.Context, nc *nats.Conn, cfg Config, onMsg func(context.Co
 // 5xx status.
 func isRetryableStartError(err error) bool {
 	if errors.Is(err, jetstream.ErrStreamNotFound) ||
+		errors.Is(err, jetstream.ErrConsumerNotFound) ||
 		errors.Is(err, nats.ErrNoResponders) ||
 		errors.Is(err, nats.ErrTimeout) ||
 		errors.Is(err, nats.ErrDisconnected) {
