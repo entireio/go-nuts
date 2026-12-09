@@ -180,17 +180,41 @@ and `jsconsumer` add the OpenTelemetry API; all three use `nats.go/jetstream`):
   (and again if it is deleted underneath a running loop). A stored config that
   fails validation is permanent and returned.
 
+  An optional `Config.BindValidator` receives a deep copy of the durable's stored
+  `jetstream.ConsumerConfig` on every bind — the first and each rebind after
+  a deletion — after the built-in checks and before anything is consumed. Its
+  error stops that bind with nothing delivered; `Start` and `Run` return it. It
+  requires `BindOnly`.
+
+  It validates the config the bind **lookup** returned, not a guarantee about
+  what is later consumed. JetStream pulls by consumer *name*, so validation
+  cannot be atomic with a concurrent replacement under that name: a durable
+  deleted and recreated between the lookup and the first pull is consumed
+  unvalidated. Callers that need strict validation should stop workers before
+  replacing a durable, or provision a new name for the changed configuration.
+
   ```go
   // Provisioned elsewhere (CLI, controller, migration), e.g. starting at the
   // end of the stream:
   //   js.CreateConsumer(ctx, "orders", jetstream.ConsumerConfig{
   //       Durable: "billing", AckPolicy: jetstream.AckExplicitPolicy,
-  //       FilterSubject: "orders.created", DeliverPolicy: jetstream.DeliverNewPolicy,
+  //       FilterSubject: "orders.created", MaxDeliver: 5,
+  //       DeliverPolicy: jetstream.DeliverNewPolicy,
   //   })
   cfg := jsconsumer.Config{
       Stream:   "orders",
       Durable:  "billing",
       BindOnly: true,
+      // Caller-owned rules for the stored config: a filter and a delivery cap.
+      BindValidator: func(c jetstream.ConsumerConfig) error {
+          if c.FilterSubject != "orders.created" {
+              return fmt.Errorf("filter is %q, want orders.created", c.FilterSubject)
+          }
+          if c.MaxDeliver <= 0 || c.MaxDeliver > 5 {
+              return fmt.Errorf("max deliver is %d, want 1..5", c.MaxDeliver)
+          }
+          return nil
+      },
       Name:     "billing",
       SpanName: "billing.consume",
   }

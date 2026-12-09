@@ -52,6 +52,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -220,6 +222,33 @@ type Config struct {
 	// A durable whose stored config fails validation is a permanent error.
 	BindOnly bool
 
+	// BindValidator, with BindOnly, is the caller's own check of the durable's
+	// stored config — a required filter, a delivery limit, anything this package
+	// cannot know. It runs on every bind, the first and each rebind [Run] makes
+	// after the loop closes or the durable was deleted and re-provisioned,
+	// after the built-in checks and before any message is consumed. It gets a
+	// deep copy of the stored [jetstream.ConsumerConfig] (slices, map and
+	// pointer fields included), so the callback may keep or modify it without
+	// affecting this package. A non-nil error stops that bind with nothing
+	// delivered to the handler. [Start] returns it. [Run] returns it too,
+	// always — a durable that fails the caller's own rules is not expected to
+	// fix itself under a retry loop, so even an error wrapping something [Run]
+	// would otherwise retry (a timeout, say) is permanent here. Only the broker
+	// lookup keeps its retry behavior. Setting it without BindOnly is a config
+	// error, since the create path has no stored config to check.
+	//
+	// # What it validates
+	//
+	// The config the bind LOOKUP returned, and no more. JetStream pulls by
+	// consumer name, not by an identity of one particular durable, so the check
+	// cannot be atomic with consumption: a durable deleted and recreated under
+	// the same name between the lookup and the first pull is consumed
+	// unvalidated, and the same applies at any later moment to a replacement the
+	// running loop has not yet noticed. Callers that need strict validation must
+	// stop the workers before replacing a durable, or provision a new name for
+	// the changed configuration and roll the workers onto it.
+	BindValidator func(stored jetstream.ConsumerConfig) error
+
 	// Tracer opens the per-message consumer span; nil uses the global OTel
 	// tracer provider.
 	Tracer trace.Tracer
@@ -356,6 +385,9 @@ func (c Config) validate(nc *nats.Conn, onMsg func(context.Context, jetstream.Ms
 	}
 	if c.FloorMonitor != nil && c.Retry != nil && c.Retry.Monitor() != nil && c.FloorMonitor != c.Retry.Monitor() {
 		return fmt.Errorf("jsconsumer(%s): %w", c.Name, errMonitorConflict)
+	}
+	if c.BindValidator != nil && !c.BindOnly {
+		return fmt.Errorf("jsconsumer(%s): BindValidator requires BindOnly: the create path has no stored config to validate", c.Name)
 	}
 	if c.BindOnly {
 		// Nothing below can be judged here: the schedule lives on the durable
@@ -673,7 +705,36 @@ func (c Config) bind(ctx context.Context, js jetstream.JetStream) (jetstream.Con
 			return nil, err
 		}
 	}
+	if c.BindValidator != nil {
+		if err := c.BindValidator(cloneConsumerConfig(stored)); err != nil {
+			return nil, &bindValidationError{fmt.Errorf("jsconsumer(%s): bound durable %s/%s rejected by BindValidator: %w", c.Name, c.Stream, c.Durable, err)}
+		}
+	}
 	return cons, nil
+}
+
+// bindValidationError marks a [Config.BindValidator] rejection so
+// [isRetryableStartError] can refuse it whatever the callback wrapped.
+type bindValidationError struct{ error }
+
+func (e *bindValidationError) Unwrap() error { return e.error }
+
+// cloneConsumerConfig copies every reference field of c, so a caller holding
+// the result shares no memory with the consumer info the client cached.
+func cloneConsumerConfig(c jetstream.ConsumerConfig) jetstream.ConsumerConfig {
+	c.BackOff = slices.Clone(c.BackOff)
+	c.FilterSubjects = slices.Clone(c.FilterSubjects)
+	c.PriorityGroups = slices.Clone(c.PriorityGroups)
+	c.Metadata = maps.Clone(c.Metadata)
+	if c.OptStartTime != nil {
+		t := *c.OptStartTime
+		c.OptStartTime = &t
+	}
+	if c.PauseUntil != nil {
+		t := *c.PauseUntil
+		c.PauseUntil = &t
+	}
+	return c
 }
 
 // createConsumer is the original path: check the ladder against the stream,
@@ -835,6 +896,10 @@ func Start(ctx context.Context, nc *nats.Conn, cfg Config, onMsg func(context.Co
 // permanent JetStream configuration/account errors whose API happens to use a
 // 5xx status.
 func isRetryableStartError(err error) bool {
+	var bve *bindValidationError
+	if errors.As(err, &bve) {
+		return false
+	}
 	if errors.Is(err, jetstream.ErrStreamNotFound) ||
 		errors.Is(err, jetstream.ErrConsumerNotFound) ||
 		errors.Is(err, nats.ErrNoResponders) ||

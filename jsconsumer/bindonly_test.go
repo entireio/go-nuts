@@ -3,11 +3,13 @@ package jsconsumer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -335,5 +337,205 @@ func TestBindOnlyRequiresDurableName(t *testing.T) {
 	cfg.Durable = ""
 	if err := Run(context.Background(), nc, cfg, func(context.Context, jetstream.Msg) {}); err == nil || !strings.Contains(err.Error(), "Durable is required") {
 		t.Fatalf("Run err = %v, want Durable-required error", err)
+	}
+}
+
+// exampleValidator is the generic rule the tests (and README) use: the durable
+// must filter on one expected subject and cap its deliveries.
+func exampleValidator(subject string) func(jetstream.ConsumerConfig) error {
+	return func(c jetstream.ConsumerConfig) error {
+		if c.FilterSubject != subject {
+			return fmt.Errorf("filter subject is %q, want %q", c.FilterSubject, subject)
+		}
+		if c.MaxDeliver <= 0 || c.MaxDeliver > 5 {
+			return fmt.Errorf("max deliver is %d, want 1..5", c.MaxDeliver)
+		}
+		return nil
+	}
+}
+
+func bindDurable(t *testing.T, js jetstream.JetStream, stream, filter string, maxDeliver int) {
+	t.Helper()
+	if _, err := js.CreateConsumer(context.Background(), stream, jetstream.ConsumerConfig{
+		Durable: "d", AckPolicy: jetstream.AckExplicitPolicy, FilterSubject: filter,
+		MaxDeliver: maxDeliver,
+	}); err != nil {
+		t.Fatalf("create durable: %v", err)
+	}
+}
+
+// TestBindValidatorRejectsInitialConfig: an invalid durable is returned from
+// Start and Run, and nothing, not even the backlog, reaches the handler.
+func TestBindValidatorRejectsInitialConfig(t *testing.T) {
+	nc, js := runTestEnv(t)
+	bindStream(t, js, "bind_v1", "bind.v1.>")
+	bindPublish(t, js, "bind.v1.ok", "backlog")
+	bindDurable(t, js, "bind_v1", "bind.v1.other", 3)
+	before := storedConfig(t, js, "bind_v1")
+
+	got, onMsg := bindCollect(t)
+	cfg := bindCfg("bind_v1")
+	cfg.BindValidator = exampleValidator("bind.v1.ok")
+	ctx := context.Background()
+
+	if _, err := Start(ctx, nc, cfg, onMsg); err == nil || !strings.Contains(err.Error(), "rejected by BindValidator") || !strings.Contains(err.Error(), "filter subject") {
+		t.Fatalf("Start err = %v, want the validator's filter error", err)
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := Run(runCtx, nc, cfg, onMsg); err == nil || !strings.Contains(err.Error(), "rejected by BindValidator") {
+		t.Fatalf("Run err = %v, want an immediate validator error", err)
+	}
+	bindPublish(t, js, "bind.v1.other", "live")
+	bindExpectNone(t, got)
+	if after := storedConfig(t, js, "bind_v1"); !reflect.DeepEqual(before, after) {
+		t.Errorf("stored config changed:\n before %+v\n after  %+v", before, after)
+	}
+}
+
+// TestBindValidatorRunsOnRebind: the first durable passes; after it is deleted
+// and replaced with one that violates the delivery limit, the rebind is
+// refused, Run returns the error, and the replacement's messages are never
+// delivered.
+func TestBindValidatorRunsOnRebind(t *testing.T) {
+	compressRunRetries(t)
+	nc, js := runTestEnv(t)
+	bindStream(t, js, "bind_v2", "bind.v2")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bindDurable(t, js, "bind_v2", "bind.v2", 3)
+
+	got, onMsg := bindCollect(t)
+	cfg := bindCfg("bind_v2")
+	cfg.BindValidator = exampleValidator("bind.v2")
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, nc, cfg, onMsg) }()
+
+	bindPublish(t, js, "bind.v2", "valid")
+	bindExpect(t, got, "valid")
+
+	if err := js.DeleteConsumer(ctx, "bind_v2", "d"); err != nil {
+		t.Fatal(err)
+	}
+	bindDurable(t, js, "bind_v2", "bind.v2", 100) // over the limit
+	bindPublish(t, js, "bind.v2", "after")
+
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "max deliver is 100") {
+			t.Fatalf("Run err = %v, want the validator's delivery-limit error", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return the rebind validation error")
+	}
+	// DeliverAll on the replacement would replay "valid" and "after" had it
+	// been consumed.
+	bindExpectNone(t, got)
+}
+
+func TestBindValidatorPassesAndRequiresBindOnly(t *testing.T) {
+	nc, js := runTestEnv(t)
+	bindStream(t, js, "bind_v3", "bind.v3")
+	bindDurable(t, js, "bind_v3", "bind.v3", 3)
+	bindPublish(t, js, "bind.v3", "ok")
+	got, onMsg := bindCollect(t)
+	var seen jetstream.ConsumerConfig
+	cfg := bindCfg("bind_v3")
+	cfg.BindValidator = func(c jetstream.ConsumerConfig) error { seen = c; return exampleValidator("bind.v3")(c) }
+	r, err := Start(context.Background(), nc, cfg, onMsg)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer r.Stop()
+	bindExpect(t, got, "ok")
+	if seen.Durable != "d" || seen.MaxDeliver != 3 {
+		t.Errorf("validator saw %+v, want the stored durable d with MaxDeliver 3", seen)
+	}
+
+	cfg.BindOnly = false
+	if err := Run(context.Background(), nc, cfg, onMsg); err == nil || !strings.Contains(err.Error(), "BindValidator requires BindOnly") {
+		t.Fatalf("Run err = %v, want BindValidator-requires-BindOnly", err)
+	}
+}
+
+// TestBindValidatorErrorsArePermanent: an error wrapping a transient sentinel
+// is still the caller's verdict on the durable, so Run returns it at once
+// rather than retrying; and the config it was handed is a deep copy.
+func TestBindValidatorErrorsArePermanent(t *testing.T) {
+	compressRunRetries(t)
+	nc, js := runTestEnv(t)
+	bindStream(t, js, "bind_v4", "bind.v4")
+	if _, err := js.CreateConsumer(context.Background(), "bind_v4", jetstream.ConsumerConfig{
+		Durable: "d", AckPolicy: jetstream.AckExplicitPolicy, FilterSubject: "bind.v4",
+		Metadata: map[string]string{"owner": "provisioner"},
+	}); err != nil {
+		t.Fatalf("create durable: %v", err)
+	}
+	cfg := bindCfg("bind_v4")
+	attempts := 0
+	cfg.BindValidator = func(c jetstream.ConsumerConfig) error {
+		attempts++
+		c.Metadata["owner"] = "mutated" // must not leak into the client's cache
+		return fmt.Errorf("check: %w", nats.ErrTimeout)
+	}
+	runCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := Run(runCtx, nc, cfg, func(context.Context, jetstream.Msg) {})
+	if !errors.Is(err, nats.ErrTimeout) || !strings.Contains(err.Error(), "rejected by BindValidator") {
+		t.Fatalf("Run err = %v, want the validator's wrapped timeout returned", err)
+	}
+	if attempts != 1 {
+		t.Errorf("validator ran %d times, want 1 (no retry)", attempts)
+	}
+	if got := storedConfig(t, js, "bind_v4").Metadata["owner"]; got != "provisioner" {
+		t.Errorf("stored metadata owner = %q, want provisioner", got)
+	}
+	if isRetryableStartError(&bindValidationError{fmt.Errorf("x: %w", nats.ErrTimeout)}) {
+		t.Error("a validation error classified as retryable")
+	}
+}
+
+// TestBindValidatorIsNotAtomicWithReplacement pins the documented boundary:
+// the validator sees the config the lookup returned, and JetStream pulls by
+// name, so a durable replaced after the lookup is consumed without ever being
+// validated. If this starts failing because the replacement IS rejected, the
+// boundary has moved and the BindValidator docs must move with it.
+func TestBindValidatorIsNotAtomicWithReplacement(t *testing.T) {
+	nc, js := runTestEnv(t)
+	bindStream(t, js, "bind_v5", "bind.v5")
+	ctx := context.Background()
+	bindDurable(t, js, "bind_v5", "bind.v5", 3) // valid at lookup time
+
+	got, onMsg := bindCollect(t)
+	var seen []int
+	cfg := bindCfg("bind_v5")
+	cfg.BindValidator = func(c jetstream.ConsumerConfig) error {
+		seen = append(seen, c.MaxDeliver)
+		if err := exampleValidator("bind.v5")(c); err != nil {
+			return err
+		}
+		// The window between the lookup and the first pull: replace the durable
+		// with one this very validator would reject.
+		if len(seen) == 1 {
+			if err := js.DeleteConsumer(ctx, "bind_v5", "d"); err != nil {
+				t.Errorf("delete: %v", err)
+			}
+			bindDurable(t, js, "bind_v5", "bind.v5", 100)
+			bindPublish(t, js, "bind.v5", "to-replacement")
+		}
+		return nil
+	}
+	r, err := Start(ctx, nc, cfg, onMsg)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer r.Stop()
+
+	bindExpect(t, got, "to-replacement")
+	if len(seen) != 1 || seen[0] != 3 {
+		t.Errorf("validator saw MaxDeliver %v, want exactly the lookup's [3]", seen)
+	}
+	if got := storedConfig(t, js, "bind_v5").MaxDeliver; got != 100 {
+		t.Errorf("consumed durable has MaxDeliver %d, want the unvalidated replacement's 100", got)
 	}
 }
